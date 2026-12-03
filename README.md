@@ -14,5 +14,8 @@ A local, offline top-down coastal race. Open `game/index.html` in a desktop brow
 - **P / Escape:** pause or resume
 - **R:** restart from the countdown
 - **Mouse:** steer toward the pointer while holding a button; hold left to accelerate or right to brake
+- **C:** cycle overview, player-follow and coastal cameras
 
-The deterministic presentation states used for the included captures are available as `?shot=start`, `?shot=play`, and `?shot=end`. They use the game's normal renderer and HUD; these presets are for presentation and are not evidence of a completed normal-play race.
+Three laps against three deterministic rivals. Everyone launches from rest; rivals lift in traffic and change lanes to pass, without player-speed rubber-banding. Brake before the hairpin and release Space to recover grip after a drift. Switching away from the game pauses the race.
+
+The four screenshots are direct, unedited browser captures of ordinary offline gameplay, including a genuine three-lap finish. There are no screenshot query modes or race-state setters.

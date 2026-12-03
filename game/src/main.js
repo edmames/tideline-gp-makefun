@@ -89,6 +89,7 @@
   let staticScene = null;
   let camera = { zoom: 1, x: W / 2, y: H / 2 };
   let cameraMode = 0;
+  let finishCameraTransition = null;
   let finishConfetti = [];
   let statusText = '';
   let toastTimer = 0;
@@ -137,12 +138,13 @@
 
   function cleanRivals() {
     return [
-      { name: 'M. SATO', number: '08', pace: 250, distance: -210, lane: -20, color: C.coral, phase: 0.2 },
-      { name: 'L. MORENO', number: '31', pace: 270, distance: -360, lane: 0, color: C.yellow, phase: 1.4 },
-      { name: 'A. KIM', number: '16', pace: 285, distance: -510, lane: 20, color: C.mint, phase: 2.8 }
+      { name: 'M. SATO', number: '08', pace: 250, cornerLoss: 0.14, distance: 8, lane: 22, color: C.coral, phase: 0.2 },
+      { name: 'L. MORENO', number: '31', pace: 270, cornerLoss: 0.18, distance: -54, lane: -22, color: C.yellow, phase: 1.4 },
+      { name: 'A. KIM', number: '16', pace: 285, cornerLoss: 0.22, distance: -116, lane: 22, color: C.mint, phase: 2.8 }
     ].map((r) => {
       const p = worldAt(r.distance, r.lane);
-      return { ...r, x: p.x, y: p.y, angle: p.angle, speed: r.pace };
+      return { ...r, baseLane: r.lane, targetLane: r.lane, x: p.x, y: p.y, angle: p.angle,
+        speed: 0, braking: false, finishedAt: null, coastDistance: 0, passUntil: -1 };
     });
   }
 
@@ -163,8 +165,10 @@
     keys.clear();
     finishConfetti = [];
     camera = { zoom: 1, x: W / 2, y: H / 2 };
-    cameraMode = 0;
+    cameraMode = toTitle ? 0 : 1;
+    finishCameraTransition = null;
     lapSplits = [];
+    toastText = ''; toastTimer = 0;
     if (!toTitle) announce('Formation lap. Three seconds to green.');
   }
 
@@ -231,7 +235,8 @@
     if (e.button === 2) pointer.right = false;
   };
   canvas.addEventListener('pointerup', releasePointer);
-  canvas.addEventListener('pointercancel', releasePointer);
+  canvas.addEventListener('pointercancel', () => { pointer.left = false; pointer.right = false; });
+  canvas.addEventListener('lostpointercapture', () => { pointer.left = false; pointer.right = false; });
 
   window.addEventListener('keydown', (e) => {
     const key = e.key.toLowerCase();
@@ -244,13 +249,18 @@
     if (key === 'enter' && stage === 'paused' && !e.repeat) togglePause();
   });
   window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-  window.addEventListener('blur', () => { keys.clear(); pointer.left = false; pointer.right = false; });
+  function suspendInput() {
+    keys.clear(); pointer.left = false; pointer.right = false;
+    if (stage === 'race') togglePause();
+  }
+  window.addEventListener('blur', suspendInput);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) suspendInput(); });
 
   function closestOnTrack(x, y) {
     return window.nearestTrack(x, y);
   }
 
-  function aiCornerMultiplier(distance) {
+  function aiCornerMultiplier(distance, cornerLoss) {
     const position = mod(distance, LENGTH);
     let strongestCorner = 0;
     for (let i = 0; i < ROAD.segments.length; i++) {
@@ -264,30 +274,71 @@
       const influence = Math.sin(((offset + 86) / 151) * Math.PI) ** 2;
       strongestCorner = Math.max(strongestCorner, severity * influence);
     }
-    return 1 - strongestCorner * 0.12;
+    return 1 - strongestCorner * cornerLoss;
   }
 
   function updateRivals(dt) {
     const raceDistance = LENGTH * window.TOTAL_LAPS;
+    // Sample traffic before advancing anyone: array order cannot decide an overtake.
+    const traffic = rivals.filter((r) => r.finishedAt === null)
+      .map((r) => ({ number: r.number, distance: r.distance, lane: r.lane, speed: r.speed }));
+    const nearPlayer = closestOnTrack(player.x, player.y);
+    if (Math.abs(nearPlayer.offset) < roadWidth * .48) {
+      traffic.push({ number: '27', distance: player.distance, lane: nearPlayer.offset, speed: player.speed });
+    }
     for (const rival of rivals) {
       if (rival.distance >= raceDistance) {
         rival.distance = raceDistance;
-        rival.speed = 0;
         if (rival.finishedAt === null) rival.finishedAt = raceTime;
-        const p = worldAt(rival.distance, rival.lane);
+        // Keep the scoring distance capped, but coast clear of the finish stripe.
+        const before = rival.speed;
+        rival.speed = Math.max(0, rival.speed - 230 * dt);
+        rival.coastDistance += rival.speed * dt;
+        rival.braking = rival.speed < before - .1;
+        const p = worldAt(rival.distance + rival.coastDistance, rival.lane);
         rival.x = p.x; rival.y = p.y; rival.angle = p.angle;
         continue;
       }
       const wave = Math.sin(raceTime * 0.13 + rival.phase) * 5;
-      const target = rival.pace * aiCornerMultiplier(rival.distance) + wave;
-      rival.speed = mix(rival.speed, target, 1 - Math.exp(-dt * 1.7));
+      let target = rival.pace * aiCornerMultiplier(rival.distance, rival.cornerLoss) + wave;
+      let leader = null;
+      let nearestGap = 140;
+      for (const other of traffic) {
+        if (other.number === rival.number) continue;
+        const gap = mod(other.distance - rival.distance + LENGTH / 2, LENGTH) - LENGTH / 2;
+        if (gap > 0 && gap < nearestGap && Math.abs(other.lane - rival.lane) < 32) {
+          leader = other; nearestGap = gap;
+        }
+      }
+      const committed = rival.distance < rival.passUntil;
+      let lane = committed ? rival.targetLane : rival.baseLane;
+      if (!committed && leader && (leader.speed < target + 8 || nearestGap < 70)) {
+        const passingLane = leader.lane >= 0 ? -32 : 32;
+        const laneClear = traffic.every((other) => {
+          const gap = mod(other.distance - rival.distance + LENGTH / 2, LENGTH) - LENGTH / 2;
+          return other.number === rival.number || Math.abs(gap) > 66 || Math.abs(other.lane - passingLane) > 29;
+        });
+        lane = laneClear ? passingLane : rival.lane;
+        if (laneClear) rival.passUntil = rival.distance + nearestGap + 80;
+      }
+      // Lift while changing lanes too, until there is real lateral clearance.
+      if (leader && Math.abs(leader.lane - rival.lane) < 31 && nearestGap < 62) {
+        target = Math.min(target, Math.max(0, leader.speed + (nearestGap - 46) * 3));
+      }
+      rival.targetLane = lane;
+      rival.lane += clamp(lane - rival.lane, -34 * dt, 34 * dt);
+      const before = rival.speed;
+      rival.speed += clamp(target - rival.speed, -370 * dt, 245 * dt);
+      rival.braking = rival.speed < before - .1;
       rival.distance = Math.min(raceDistance, rival.distance + rival.speed * dt);
       if (rival.distance >= raceDistance) {
-        rival.speed = 0;
         rival.finishedAt = raceTime;
       }
       const p = worldAt(rival.distance, rival.lane);
-      rival.x = p.x; rival.y = p.y; rival.angle = p.angle;
+      const ahead = worldAt(rival.distance + 23, rival.lane);
+      const heading = Math.atan2(ahead.y - p.y, ahead.x - p.x);
+      rival.x = p.x; rival.y = p.y;
+      rival.angle = normAngle(rival.angle + normAngle(heading - rival.angle) * (1 - Math.exp(-dt * 12)));
     }
   }
 
@@ -397,7 +448,12 @@
       player.distance += delta;
       player.distance = Math.max(0, player.distance);
     }
-    player.completed = Math.max(0, Math.floor(player.distance / LENGTH));
+    // Only ordered checkpoint crossings may award a lap, never distance alone.
+    if (delta > 0 && now.distance < near.distance && stage === 'race' &&
+        player.distance >= (player.completed + 1) * LENGTH) {
+      player.distance = player.completed * LENGTH + now.distance;
+      player.nextCheckpoint = 0;
+    }
     player.lap = Math.min(window.TOTAL_LAPS, player.completed + 1);
 
     if (player.drift > 0.28 && Math.abs(steer) > 0.3 && player.speed > 140) {
@@ -432,7 +488,7 @@
 
   function updateCheckpoints(oldDistance, newDistance) {
     for (;;) {
-      const lapBase = Math.floor(oldDistance / LENGTH) * LENGTH;
+      const lapBase = player.completed * LENGTH;
       const target = player.nextCheckpoint < cpMarks.length
         ? lapBase + cpMarks[player.nextCheckpoint] * LENGTH
         : (lapBase + LENGTH);
@@ -857,10 +913,10 @@
     ctx.fillRect(0, -12, 4, 24);
     ctx.fillStyle = isPlayer ? '#f1d89d' : color; ctx.fillRect(19, -10, 4, 20);
     ctx.fillStyle = '#fff2ce'; ctx.fillRect(22, -6, 3, 4); ctx.fillRect(22, 3, 3, 4);
-    ctx.fillStyle = car.braking && isPlayer ? '#ff6b56' : '#c34f48';
+    ctx.fillStyle = car.braking ? '#ff6b56' : '#c34f48';
     ctx.fillRect(-23, -8, 3, 5); ctx.fillRect(-23, 4, 3, 5);
     ctx.fillStyle = 'rgba(255,107,86,.34)';
-    if (car.braking && isPlayer) { ctx.beginPath(); ctx.ellipse(-27, 0, 8, 9, 0, 0, TAU); ctx.fill(); }
+    if (car.braking) { ctx.beginPath(); ctx.ellipse(-27, 0, 8, 9, 0, 0, TAU); ctx.fill(); }
     if (options.number) {
       ctx.fillStyle = 'rgba(248,238,205,.90)'; ctx.fillRect(-6, -6, 16, 12);
       if (options.number === '31') {
@@ -978,15 +1034,27 @@
 
     text('RACE TIME', 1232, 49, 15, C.muted, 700);
     text(formatTime(raceTime), 1230, 107, 28, C.text, 700, 'left', 'monospace');
+    text('BEST LAP', 1232, 132, 11, C.muted, 700);
+    text(player.bestLapTime === null ? '--:--.--' : formatTime(player.bestLapTime), 1400, 132, 11, C.teal, 700, 'right', 'monospace');
     const order = standings();
     ctx.fillStyle = 'rgba(246,240,227,.2)'; ctx.fillRect(1415, 27, 1, 102);
     text('RUNNING ORDER', 1440, 36, 12, C.muted, 700);
+    text('EST. GAP', 1808, 36, 10, C.muted, 700, 'right');
     order.forEach((r, i) => {
       const y = 58 + i * 22;
       ctx.fillStyle = r.player ? C.teal : r.color;
       ctx.fillRect(1440, y - 11, 4, 14);
       text(`${i + 1}  ${r.name}`, 1455, y, 14, r.player ? C.teal : C.text, r.player ? 700 : 500);
-      text(r.player ? 'YOU' : r.number, 1794, y, 12, C.muted, 600, 'right');
+      const ahead = order[i - 1];
+      let gapLabel = 'LEAD';
+      if (ahead) {
+        const distanceGap = Math.max(0, ahead.distance - r.distance);
+        const timedGap = r.finishedAt !== null && ahead.finishedAt !== null
+          ? Math.max(0, r.finishedAt - ahead.finishedAt)
+          : distanceGap / Math.max(r.speed || r.pace || 250, 55);
+        gapLabel = Number.isFinite(timedGap) ? `+${timedGap.toFixed(1)}s` : '\u2014';
+      }
+      text(gapLabel, 1808, y, 12, i === 0 ? C.teal : C.text, 600, 'right', 'monospace');
     });
 
     if (stage === 'race' || stage === 'paused') {
@@ -1003,7 +1071,7 @@
   }
 
   function standings() {
-    const rows = [{ name: 'TIDELINE', player: true, distance: player.distance, color: C.teal, number: '27', finishedAt: player.finishedAt }];
+    const rows = [{ name: 'TIDELINE', player: true, distance: player.distance, speed: player.speed, color: C.teal, number: '27', finishedAt: player.finishedAt }];
     for (const r of rivals) rows.push({ ...r, player: false, name: r.name });
     const finishDistance = LENGTH * window.TOTAL_LAPS;
     rows.sort((a, b) => {
@@ -1026,6 +1094,7 @@
     controlKey(1031, 987, 'A D / ← →', 'STEER');
     controlKey(1247, 987, 'SPACE', 'DRIFT');
     controlKey(1408, 987, 'P / ESC', 'PAUSE');
+    controlKey(1530, 987, 'C', 'CAMERA');
     text('MOUSE · AIM + HOLD', 1835, 996, 13, C.teal, 700, 'right');
     text('LEFT THROTTLE / RIGHT BRAKE', 1835, 1019, 11, C.muted, 600, 'right');
   }
@@ -1142,12 +1211,29 @@
   }
 
   function drawScene() {
+    if (stage === 'finished' && finishCameraTransition === null) {
+      finishCameraTransition = { from: { ...camera }, startedAt: lastTime };
+      cameraMode = 0;
+    }
     if (cameraMode === 1) {
-      camera = { zoom: 1.64, x: clamp(mapX(player.x), 586, 2614), y: clamp(mapY(player.y), 330, 1170) };
+      const lookAhead = 70;
+      camera = {
+        zoom: 1.64,
+        x: clamp(mapX(player.x + Math.cos(player.angle) * lookAhead), 350, 2850),
+        y: clamp(mapY(player.y + Math.sin(player.angle) * lookAhead), 230, 1270)
+      };
     } else if (cameraMode === 2) {
       camera = { zoom: 1.30, x: 1470, y: 505 };
     } else {
       camera = { zoom: 1, x: W / 2, y: H / 2 };
+    }
+    if (stage === 'finished' && cameraMode === 0 && finishCameraTransition) {
+      const t = clamp((lastTime - finishCameraTransition.startedAt) / 650, 0, 1);
+      if (t < 1) {
+        const eased = t * t * (3 - 2 * t);
+        const from = finishCameraTransition.from;
+        camera = { zoom: mix(from.zoom, 1, eased), x: mix(from.x, W / 2, eased), y: mix(from.y, H / 2, eased) };
+      }
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#172a36'; ctx.fillRect(0, 0, cssWidth, cssHeight);
